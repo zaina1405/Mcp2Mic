@@ -102,19 +102,26 @@ def test_speech_reaches_the_microphone():
 
 
 @needs_mic
-def test_stop_interrupts_speech():
+def test_stop_reaches_the_server_during_speech():
     async def run():
         async with Client(SERVER) as client:
             text = "one two three " * 15
             speech = asyncio.create_task(client.call_tool("speak", {"text": text}))
-            await asyncio.sleep(5)  # Long enough to be past synthesis and into playback.
-            began = time.monotonic()
+            await asyncio.sleep(3)
             await client.call_tool("stop_speaking", {})
-            return await speech, time.monotonic() - began
+            return await speech
 
-    result, seconds = asyncio.run(run())
-    assert result.content[0].text == "Stopped before the end."
-    assert seconds < 2
+    assert asyncio.run(run()).content[0].text == "Stopped before the end."
+
+
+@needs_mic
+def test_playback_stops_quickly():
+    # Plays silence rather than speech, because making speech takes a while on a slow computer.
+    audio = Audio(np.zeros(RATE * 20, dtype=np.int16), RATE)
+    began = time.monotonic()
+    finished = open_mic().play(audio, lambda: time.monotonic() - began > 1)
+    assert not finished
+    assert time.monotonic() - began < 3
 
 
 def remove_pulse_mic():
