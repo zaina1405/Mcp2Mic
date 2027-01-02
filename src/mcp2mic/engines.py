@@ -9,9 +9,12 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Protocol
+
+import numpy as np
 
 from .audio import Audio, read_wav
 from .errors import Mcp2MicError
@@ -51,6 +54,25 @@ class _CommandEngine:
             source.write_text(text, encoding="utf-8")
             self._render(source, target, voice)
             return read_wav(target)
+
+    def stream_synthesize(self, text: str, voice: str | None) -> Iterator[Audio]:
+        """Render the first word first, then the rest, so playback can start early."""
+        match = re.match(r"^(.{20,}?[,.!?;:])\s+(.+)$", text, re.DOTALL)
+        first, rest = match.groups() if match else (text, "")
+        if not rest:
+            yield from self._stream_chunk(first, voice)
+            return
+        with ThreadPoolExecutor(1) as pool:
+            later = pool.submit(lambda: list(self._stream_chunk(rest, voice)))
+            yield from self._stream_chunk(first, voice)
+            yield from later.result()
+
+    def _stream_chunk(self, text: str, voice: str | None) -> Iterator[Audio]:
+        with tempfile.TemporaryDirectory(prefix="mcp2mic-") as folder:
+            source, target = Path(folder, "speech.txt"), Path(folder, "speech.wav")
+            source.write_text(text, encoding="utf-8")
+            self._render(source, target, voice)
+            yield read_wav(target)
 
     def _render(self, source: Path, target: Path, voice: str | None) -> None:
         raise NotImplementedError
@@ -92,6 +114,41 @@ class WindowsEngine(_CommandEngine):
             " | ForEach-Object Name"
         ).splitlines()
 
+class SapiEngine(WindowsEngine):
+    """Windows voices in-process. voices() is inherited."""
+
+    def synthesize(self, text: str, voice: str | None) -> Audio:
+        import pythoncom
+
+        pythoncom.CoInitialize()  # each worker thread needs this
+        try:
+            return self._speak(text, voice)
+        finally:
+            pythoncom.CoUninitialize()
+
+    def _stream_chunk(self, text: str, voice: str | None) -> Iterator[Audio]:
+        yield self.synthesize(text, voice)
+
+    def _speak(self, text: str, voice: str | None) -> Audio:
+        from win32com.client import Dispatch
+
+        speaker = Dispatch("SAPI.SpVoice")
+        stream = Dispatch("SAPI.SpMemoryStream")
+        stream.Format.Type = 22  # 22.05 kHz, 16-bit mono
+        speaker.AllowAudioOutputFormatChangesOnNextSet = False
+        speaker.AudioOutputStream = stream
+        if voice:
+            tokens = speaker.GetVoices()
+            for i in range(tokens.Count):
+                token = tokens.Item(i)
+                if token.GetDescription().startswith(voice):
+                    speaker.Voice = token
+                    break
+            else:
+                raise Mcp2MicError(f"Unknown voice {voice!r}")
+        speaker.Speak(text, 16)  # plain text, never XML
+        samples = np.frombuffer(bytes(stream.GetData()), dtype=np.int16)
+        return Audio(samples, 22050)
 
 class MacEngine(_CommandEngine):
     """The voices built into macOS, through `say`."""
@@ -133,7 +190,7 @@ class EspeakEngine(_CommandEngine):
 
 def _system_engine() -> Engine:
     if sys.platform == "win32":
-        return WindowsEngine()
+        return SapiEngine()
     if sys.platform == "darwin":
         return MacEngine()
     return EspeakEngine()

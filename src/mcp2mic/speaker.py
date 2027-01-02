@@ -1,8 +1,11 @@
 """Ties an engine to a mic, one utterance at a time."""
 
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 
+import numpy as np
+
+from .audio import Audio
 from .engines import Engine
 from .errors import Mcp2MicError
 from .mics import Mic
@@ -47,8 +50,27 @@ class Speaker:
             if stopped():
                 return False
             mic = self.mic()
-            audio = self.engine.synthesize(text, voice or self._voice)
-            return mic.play(audio, stopped)
+            stream_synthesize = getattr(self.engine, "stream_synthesize", None)
+            if stream_synthesize is None:
+                return mic.play(
+                    self.engine.synthesize(text, voice or self._voice), stopped
+                )
+            audios = stream_synthesize(text, voice or self._voice)
+            play_stream = getattr(mic, "play_stream", None)
+            if play_stream is not None:
+                return play_stream(audios, stopped)
+            return mic.play(_join(audios), stopped)
 
     def stop(self) -> None:
         self._generation += 1
+
+
+def _join(audios: Iterable[Audio]) -> Audio:
+    iterator = iter(audios)
+    try:
+        first = next(iterator)
+    except StopIteration:
+        raise Mcp2MicError("The speech engine produced no audio.") from None
+    samples = [first.samples]
+    samples.extend(audio.samples for audio in iterator)
+    return Audio(np.concatenate(samples), first.rate)

@@ -8,7 +8,8 @@ Discord record from the other. The names confuse everyone: on Windows we play in
 import shutil
 import subprocess
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
+from itertools import chain
 from typing import Protocol
 
 from .audio import Audio
@@ -23,6 +24,12 @@ class Mic(Protocol):
 
     def play(self, audio: Audio, stopped: Callable[[], bool]) -> bool:
         """Play until the end or until `stopped()`. Return True if it reached the end."""
+        ...
+
+    def play_stream(
+        self, audios: Iterable[Audio], stopped: Callable[[], bool]
+    ) -> bool:
+        """Play audio chunks until the end or until `stopped()`."""
         ...
 
 
@@ -41,32 +48,44 @@ class CableMic:
         self.app_device = app_device
 
     def play(self, audio: Audio, stopped: Callable[[], bool]) -> bool:
+        return self.play_stream(iter([audio]), stopped)
+
+    def play_stream(
+        self, audios: Iterable[Audio], stopped: Callable[[], bool]
+    ) -> bool:
         import sounddevice as sd
 
         try:
-            return self._play(audio, stopped)
+            return self._play_stream(audios, stopped)
         except sd.PortAudioError as error:
             raise Mcp2MicError(f"Could not play into {self.device_name!r}: {error}") from error
 
-    def _play(self, audio: Audio, stopped: Callable[[], bool]) -> bool:
+    def _play_stream(
+        self, audios: Iterable[Audio], stopped: Callable[[], bool]
+    ) -> bool:
         import sounddevice as sd
-
+        iterator = iter(audios)
+        try:
+            first = next(iterator)
+        except StopIteration:
+            return True
         info = sd.query_devices(self._index)
         channels = min(2, info["max_output_channels"])
         is_wasapi = sd.query_hostapis(info["hostapi"])["name"] == "Windows WASAPI"
         with sd.OutputStream(
             device=self._index,
-            samplerate=audio.rate,
+            samplerate=first.rate,
             channels=channels,
             dtype="int16",
             # WASAPI rejects any sample rate but the device's own unless told to convert.
             extra_settings=sd.WasapiSettings(auto_convert=True) if is_wasapi else None,
         ) as stream:
-            for block in _blocks(audio):
-                if stopped():
-                    stream.abort()
-                    return False
-                stream.write(block.repeat(channels).reshape(-1, channels))
+            for audio in chain((first,), iterator):
+                for block in _blocks(audio):
+                    if stopped():
+                        stream.abort()
+                        return False
+                    stream.write(block.repeat(channels).reshape(-1, channels))
         return True
 
 
@@ -146,8 +165,18 @@ class PulseMic:
         return any(line.split("\t")[1] == name for line in lines)
 
     def play(self, audio: Audio, stopped: Callable[[], bool]) -> bool:
+        return self.play_stream(iter([audio]), stopped)
+
+    def play_stream(
+        self, audios: Iterable[Audio], stopped: Callable[[], bool]
+    ) -> bool:
         # The devices vanish if the audio server restarts while we are running.
         self._create_missing()
+        iterator = iter(audios)
+        try:
+            first = next(iterator)
+        except StopIteration:
+            return True
         player = subprocess.Popen(
             [
                 "pacat",
@@ -156,7 +185,7 @@ class PulseMic:
                 # Without this, PipeWire plays into the default output if the sink is missing.
                 "--property=node.dont-fallback=true",
                 "--format=s16le",
-                f"--rate={audio.rate}",
+                f"--rate={first.rate}",
                 "--channels=1",
                 "--latency-msec=100",
             ],
@@ -165,12 +194,13 @@ class PulseMic:
             stderr=subprocess.PIPE,
         )
         try:
-            for block in _blocks(audio):
-                if stopped():
-                    player.kill()
-                    return False
-                player.stdin.write(block.tobytes())
-                player.stdin.flush()
+            for audio in chain((first,), iterator):
+                for block in _blocks(audio):
+                    if stopped():
+                        player.kill()
+                        return False
+                    player.stdin.write(block.tobytes())
+                    player.stdin.flush()
         except BrokenPipeError:
             pass  # pacat quit early. Its exit code and stderr below say why.
         finally:

@@ -16,6 +16,19 @@ class FakeEngine:
         return ["fake"]
 
 
+class StreamingEngine:
+    def __init__(self, second_ready):
+        self.second_ready = second_ready
+
+    def stream_synthesize(self, text, voice):
+        yield Audio(np.zeros(10, dtype=np.int16), 1000)
+        self.second_ready.wait(2)
+        yield Audio(np.ones(10, dtype=np.int16), 1000)
+
+    def voices(self):
+        return ["fake"]
+
+
 class HeldMic:
     """Plays until the test releases it or the speaker is stopped."""
 
@@ -35,6 +48,21 @@ class HeldMic:
         return True
 
 
+class StreamingMic:
+    app_device = "Fake"
+
+    def __init__(self):
+        self.first = threading.Event()
+        self.chunks = []
+
+    def play_stream(self, audios, stopped):
+        for audio in audios:
+            self.chunks.append(audio)
+            if len(self.chunks) == 1:
+                self.first.set()
+        return True
+
+
 def start(speaker, results):
     thread = threading.Thread(target=lambda: results.append(speaker.say("hi")))
     thread.start()
@@ -45,6 +73,21 @@ def test_say_reports_that_it_finished():
     mic = HeldMic()
     mic.release.set()
     assert Speaker(FakeEngine(), lambda: mic).say("hi") is True
+
+
+def test_streaming_playback_starts_before_the_rest_is_ready():
+    second_ready = threading.Event()
+    mic = StreamingMic()
+    speaker = Speaker(StreamingEngine(second_ready), lambda: mic)
+    result = []
+    thread = threading.Thread(target=lambda: result.append(speaker.say("hi there")))
+    thread.start()
+    assert mic.first.wait(2)
+    assert len(mic.chunks) == 1
+    second_ready.set()
+    thread.join(2)
+    assert result == [True]
+    assert len(mic.chunks) == 2
 
 
 def test_stop_cancels_current_and_waiting_speech_but_not_later_speech():
